@@ -1,10 +1,12 @@
 /*
  * Activation memory: 3 rows x 8 INT4 elements (K = 8 contraction depth).
  *
- * Written one nibble at a time (elem 0..7). Read out per row as an
- * INT4 *pair* {A[row][2j+1], A[row][2j]} selected by a 2-bit pair
- * index — the systolic array consumes two contraction steps per cycle.
- * Rows read as 0 when not enabled (feeds zeros outside the wavefront).
+ * Written one nibble at a time (elem 0..7). Read out as an INT4 *pair*
+ * {A[row][2j+1], A[row][2j]} through a SINGLE port, addressed by
+ * (row, pair) -- the time-multiplexed single PE only ever computes
+ * one (row,col) output at a time (see control.v), so there is no
+ * skewed wavefront and no need for concurrent per-row read ports.
+ * Output is 0 when not enabled.
  */
 
 `default_nettype none
@@ -15,9 +17,10 @@ module memory_a (
     input  wire [1:0]  write_line,      // row 0..2
     input  wire [2:0]  write_elem,      // element 0..7
     input  wire [3:0]  data_in,
-    input  wire [2:0]  read_enable,     // per-row
-    input  wire [5:0]  read_pair,       // 2-bit pair index per row (0..3)
-    output wire [23:0] data_out         // 3 rows x 8-bit pair
+    input  wire        read_enable,
+    input  wire [1:0]  read_row,        // row 0..2
+    input  wire [1:0]  read_pair,       // pair slot 0..3
+    output wire [7:0]  data_out         // one 8-bit pair
 );
 
     reg [3:0] mem [0:2][0:7];
@@ -27,14 +30,8 @@ module memory_a (
             mem[write_line][write_elem] <= data_in;
     end
 
-    genvar i;
-    generate
-        for (i = 0; i < 3; i = i + 1) begin : read_row
-            wire [1:0] pair = read_pair[2*i +: 2];
-            assign data_out[8*i +: 8] = read_enable[i]
-                ? {mem[i][{pair, 1'b1}], mem[i][{pair, 1'b0}]}
-                : 8'd0;
-        end
-    endgenerate
+    assign data_out = read_enable
+        ? {mem[read_row][{read_pair, 1'b1}], mem[read_row][{read_pair, 1'b0}]}
+        : 8'd0;
 
 endmodule

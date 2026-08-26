@@ -18,7 +18,7 @@ project:
     - "control.v"
     - "memory_a.v"
     - "memory_b.v"
-    - "array.v"
+    - "result_mem.v"
     - "pe.v"
 
 pinout:
