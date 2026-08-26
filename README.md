@@ -2,11 +2,13 @@
 
 # Int7+1 Sparse Mini-TPU
 
-A 3x3 output-stationary systolic array with **1:2 structured sparsity baked
-into the weight format** — Roune's Int7+1 concept: a 7-bit integer multiplier
-where the 8th bit encodes which of two adjacent contraction steps holds the
-non-zero value. Plus a **native int8 dense mode** at half throughput, so
-off-the-shelf int8-quantized models map directly.
+Computes with **1:2 structured sparsity baked into the weight format** —
+Roune's Int7+1 concept: a 7-bit integer multiplier where the 8th bit
+encodes which of two adjacent contraction steps holds the non-zero value.
+Plus a **native int8 dense mode** at half throughput, so off-the-shelf
+int8-quantized models map directly. Runs on a single time-multiplexed PE
+(not a 9-PE array — SPI dominates latency either way, so spatial
+parallelism bought nothing but area); targets a Tiny Tapeout 1x2 tile.
 
 - [Read the documentation for project](docs/info.md)
 - Architecture and dataflow diagrams: [docs/Architecture.drawio](docs/Architecture.drawio), [docs/Dataflow.drawio](docs/Dataflow.drawio)
@@ -66,22 +68,32 @@ bits, E2M3 fits exactly 7 — the Int7 container.
 
 ## Architecture
 
-Output-stationary systolic array following the silicon-proven
-[Mini-TPU v2](https://github.com/MILOUDIAS/IEEE_ttsky_mini_tpu_spi):
-activation pairs flow right, Int7+1 weight bytes flow down, results
-accumulate in place. Computes `C = A(3x8 INT4) x W(8x3)` exactly in 14-bit
-accumulators, in an 8-cycle skewed wavefront. K=8 (sparse) tiles the
-power-of-two layer widths of real models with no padding.
+One PE, time-multiplexed across all 9 (row,col) outputs. Originally a
+3x3 output-stationary systolic array following the silicon-proven
+[Mini-TPU v2](https://github.com/MILOUDIAS/IEEE_ttsky_mini_tpu_spi)
+(activation pairs right, Int7+1 weight bytes down, skewed 8-cycle
+wavefront). Measuring real synthesis showed the 9 PEs' registers and
+replicated 7x4 multiplier were the dominant cost — 58%+ of all
+flip-flops and most of the combinational logic — for parallelism the
+SPI-bound interface never needed: a RUN's ~1500-cycle SPI load time
+dwarfs any plausible compute latency. So the array became a single PE,
+sequenced by a `(cur_row, cur_col, step)` controller through all 9
+outputs, row-major, 4 accumulate cycles + 1 commit cycle each:
 
 ```
-            W col 0    W col 1    W col 2      (Int7+1 bytes, skewed)
-               |          |          |
-A row 0 --> [PE 00] -> [PE 01] -> [PE 02]      A rows: INT4 pairs
-               |          |          |          (2 contraction steps
-A row 1 --> [PE 10] -> [PE 11] -> [PE 12]       per cycle)
-               |          |          |
-A row 2 --> [PE 20] -> [PE 21] -> [PE 22]
+RUN issued -> for (row,col) in 9 outputs, row-major:
+                for step in 0..3: acc += value(W[col][step]) * A[row][step]  (4 cycles)
+                result_mem[row][col] <= acc; acc <= 0                        (1 commit cycle)
+              ready_to_send
 ```
+
+~45 cycles total — still under 5% of the SPI load time, so the
+serialization is free. `pe.v` is byte-for-byte unchanged; only the
+execution strategy (spatial -> temporal) and the memory read ports (3
+concurrent -> 1 each, since there's no more skewed wavefront to feed)
+changed. `C = A(3x8 INT4) x W(8x3)` is exact in 14-bit accumulators; K=8
+(sparse) tiles the power-of-two layer widths of real models with no
+padding.
 
 ### SPI instruction set (16 bits, LSB-first; SCLK <= clk/6)
 
@@ -89,29 +101,31 @@ A row 2 --> [PE 20] -> [PE 21] -> [PE 22]
 |-------------|------------------------|-------------|
 | `LOAD A`    | `10 0 rr eee 0000aaaa` | INT4 activation into row `r` (0-2), element `e` (0-7) |
 | `LOAD B`    | `10 1 cc 0ss wwwwwwww` | Weight byte into column `c` (0-2), pair slot `s` (0-3) |
-| `RUN`       | `01 d 0000000000000`   | Clear accumulators, run 8 cycles; `d`=1 selects int8 dense |
+| `RUN`       | `01 d 0000000000000`   | Clear accumulators, run ~45 cycles (9 outputs x (4 acc + 1 commit)); `d`=1 selects int8 dense |
 | `STORE`     | `11 b rr cc 000000000` | Result byte of C[r][c] on `uo_out` (`b`: low byte / high 6 bits) |
 
 Pins: `ui[0]`=MOSI, `ui[1]`=CS, `ui[2]`=SCLK; `uo_out`=result byte;
-`uio[0]`=MISO, `uio[1]`=ready.
+`uio[0]`=MISO, `uio[1]`=ready. MISO streams the full 126-bit result set
+(unchanged capability — `result_mem.v` exposes the same flat bus
+`array.v` used to).
 
 ## File Structure
 
 ```
 src/
   project.v     # Top-level TT module (tt_um_kashif_int7_sparse_tpu)
-  tpu.v         # Core: control + memories + array + result mux
+  tpu.v         # Core: control + memories + ONE PE + result memory + result mux
   spi.v         # SPI slave, 16-bit instructions, 126-bit readback
-  control.v     # LOAD/RUN/STORE decode, skewed wavefront counter
-  memory_a.v    # Activations: 3 rows x 8 INT4, read as pairs
-  memory_b.v    # Weights: 3 cols x 4 Int7+1 bytes (= dense 8x3)
-  array.v       # 3x3 systolic array, 14-bit accumulators
-  pe.v          # Int7+1 sparse / int8 dense MAC
+  control.v     # LOAD/RUN/STORE decode, (row,col,step) sequencer
+  memory_a.v    # Activations: 3 rows x 8 INT4, single-port read
+  memory_b.v    # Weights: 3 cols x 4 Int7+1 bytes, single-port read
+  result_mem.v  # 9 x 14-bit result store, addressed by (row,col)
+  pe.v          # Int7+1 sparse / int8 dense MAC (one instance, reused)
 test/
   tb.v          # Verilog testbench (GL_TEST compatible)
   test.py       # 9 cocotb tests with independent golden model
   Makefile      # icarus/cocotb build
-info.yaml       # TT metadata: 2x2 tile, 5 MHz, SKY130A
+info.yaml       # TT metadata: 1x2 tile, 5 MHz, SKY130A
 ```
 
 ## Verification
@@ -132,8 +146,11 @@ matmul — shares no structure with the RTL):
 | `test_mxfp6_e2m3_dense` | E2M3 weights via dense path == true (spec-formula) E2M3 dot x8, bit-exact; all 64 codes fit Int7 |
 | `test_mxfp6_e2m3_sparse` | E2M3 through the 1:2-sparse path, element-exact incl. |60|, subnormals, -0 |
 
-CI: RTL tests, GDS build, TT precheck, and gate-level test all green
-(K=6 baseline measured 58.7% utilization on 2x2; K=8 adds ~57 flops).
+CI: RTL tests, GDS build, TT precheck, and gate-level test all green.
+K=8 parallel 9-PE array measured 69.5% GPL / 59.7% effective on 2x2;
+serializing to one time-multiplexed PE cut chip area ~52% and measured
+69.4% GPL / 60.3% effective on **1x2** — real CI placement, not an
+estimate.
 
 ## ASIC Notes (per TT HDL guide + reference REPORT lessons)
 
@@ -147,7 +164,8 @@ CI: RTL tests, GDS build, TT precheck, and gate-level test all green
 ## Target
 
 - **Shuttle**: TTSKY26c (SkyWater SKY130A)
-- **Tile**: 2x2 (~167x108 um each)
+- **Tile**: 1x2 (~167x108 um each) — measured 69.4% GPL / 60.3% effective
+  utilization, under the fleet's 65% safe-placement rule
 - **Clock**: 5 MHz (SPI SCLK <= 833 kHz)
 
 ## References

@@ -8,14 +8,22 @@ You can also include images in this folder and reference them in the markdown. E
 
 ## How it works
 
-A mini TPU built around a **3x3 output-stationary systolic array** whose weight
-format bakes in **1:2 structured sparsity**: the **Int7+1** format. Each 8-bit
-weight byte `{select, value[6:0]}` carries a 7-bit signed value plus a select
-bit that says which of **two consecutive contraction steps** (k = 2j or
-k = 2j+1) the value occupies — the other position is zero. The 8th bit that a
-plain INT8 weight would spend on precision is repurposed as the sparsity
-index, in the spirit of NVIDIA's 2:4 sparsity (arXiv:2104.08378) but simpler
-and cheaper.
+A mini TPU whose weight format bakes in **1:2 structured sparsity**: the
+**Int7+1** format. Each 8-bit weight byte `{select, value[6:0]}` carries a
+7-bit signed value plus a select bit that says which of **two consecutive
+contraction steps** (k = 2j or k = 2j+1) the value occupies — the other
+position is zero. The 8th bit that a plain INT8 weight would spend on
+precision is repurposed as the sparsity index, in the spirit of NVIDIA's
+2:4 sparsity (arXiv:2104.08378) but simpler and cheaper.
+
+The math runs on **one time-multiplexed processing element**, not a spatial
+array: a SPI-driven design is completely SPI-bound (a RUN's operands take
+~1500 SPI clocks to load), so a RUN's compute latency is practically free
+no matter how many outputs share one PE. The original 3x3 systolic array
+spent most of its flip-flops and combinational logic on 9-way spatial
+parallelism — including the 7x4 multiplier, replicated nine times — that
+bought nothing; serializing to one PE cut chip area ~52% and dropped the
+design from a 2x2 to a **1x2 tile**.
 
 The hardware payoff is in the processing element: the activation pipe carries
 an INT4 *pair* (two contraction steps), and the select bit steers a 4-bit
@@ -35,11 +43,12 @@ the 8x3 dense-equivalent weight matrix. Results are exact 14-bit signed values
 with no padding. A **native int8 dense mode** (RUN instruction flag) reuses
 the same PEs with each byte as a full int8 weight for one contraction step
 (K=4, half throughput) — so off-the-shelf int8-quantized models map directly,
-per Roune's compatibility recommendation. Architecture, SPI protocol, and skewed-wavefront control
-follow the proven reference mini-TPU
+per Roune's compatibility recommendation. SPI protocol follows the proven reference mini-TPU
 ([MILOUDIAS/IEEE_ttsky_mini_tpu_spi](https://github.com/MILOUDIAS/IEEE_ttsky_mini_tpu_spi)),
-widened to a 16-bit instruction. Block and dataflow diagrams:
-`docs/Architecture.drawio`, `docs/Dataflow.drawio`.
+widened to a 16-bit instruction; a `(row, col, step)` sequencer replaced
+the skewed wavefront when the array serialized to one PE (see REPORT.md).
+Block and dataflow diagrams: `docs/Architecture.drawio`,
+`docs/Dataflow.drawio`.
 
 ### Instruction set (16 bits, sent LSB-first over SPI)
 
@@ -47,12 +56,12 @@ widened to a 16-bit instruction. Block and dataflow diagrams:
 |-------------|------------------------|-------------|
 | `LOAD A`    | `10 0 rr eee 0000aaaa` | INT4 activation `a` into row `r` (0-2), element `e` (0-7) |
 | `LOAD B`    | `10 1 cc 0ss wwwwwwww` | Int7+1 byte `w` into column `c` (0-2), pair slot `s` (0-3) |
-| `RUN`       | `01 d 0000000000000`   | Clear accumulators, run the wavefront (8 cycles); `d`=0 Int7+1 sparse (K=8), `d`=1 int8 dense (K=4) |
+| `RUN`       | `01 d 0000000000000`   | Clear accumulators, run all 9 outputs on one PE (~45 cycles); `d`=0 Int7+1 sparse (K=8), `d`=1 int8 dense (K=4) |
 | `STORE`     | `11 b rr cc 000000000` | Drive result byte of C[r][c] on `uo_out`: `b`=0 low byte, `b`=1 high 6 bits |
 
 SCLK must be at most clk/6 (the SPI bit counter crosses clock domains
 unsynchronised, as in the reference). The `ready` pin (uio[1]) pulses when a
-RUN completes; alternatively just wait 8+ clock cycles.
+RUN completes; alternatively just wait ~45+ clock cycles.
 
 ## How to test
 
@@ -81,21 +90,20 @@ MOSI/CS/SCLK and reads the result bytes on `uo_out`.
 
 | Feature | Mini-TPU (IEEE) | NVFP4 Ternary TPU | **This design** |
 |---------|-----------------|-------------------|-----------------|
-| Array | 3×3 = 9 PEs | 4×4 = 16 PEs | **3×3 = 9 PEs** |
+| PE count | 3×3 = 9 PEs, spatial | 4×4 = 16 PEs, spatial | **1 PE, time-multiplexed over 9 outputs** |
 | Weight format | INT4 | E2M1 (NVFP4) | **Int7+1 (7-bit + select)** |
 | Activation | INT4 | Ternary {-1,0,+1} | **INT4 pairs** |
-| Multiplier | 4×4 hardware | None (MUX-add) | **7×4 hardware + 4-bit mux** |
+| Multiplier | 4×4 hardware | None (MUX-add) | **7×4 hardware (1 instance, reused)** |
 | Sparsity | None | None | **50% baked in (1:2)** |
 | Computation | Matrix-matrix (GEMM) | Matrix-vector | **True GEMM (K=8)** |
 | PE registers | 3 | 2 | **3** |
-| PE gates | ~200+ | ~74 | **~180-230** |
-| FFs per PE | 12 | 14 | **28** |
-| Effective MACs/cycle | 9 | 16 | **18 (2× sparsity)** |
+| PE gates | ~200+ | ~74 | **~180-230 (×1, not ×9)** |
+| RUN latency | 8 cycles (parallel) | n/a | **~45 cycles (serialized; still <5% of SPI load time)** |
 | I/O | SPI (12-bit instr) | Direct pin streaming | **SPI (16-bit instr)** |
 | On-chip memory | Yes (weights + acts) | No | **Yes (weights + acts)** |
 | Weight reuse | Yes | No | **Yes** |
 | ReLU | No | Yes | **No** |
-| Tile | 1×1 | 1×1 | **1×2** |
+| Tile | 1×1 | 1×1 | **1×2 (measured 60.3% effective)** |
 | Accumulator | 4-bit (mod 16) | 10-bit signed | **14-bit signed (exact)** |
 | Native int8 dense mode | No | No | **Yes (RUN flag, half rate)** |
 | Numerics | Educational INT4 | NVFP4 (Blackwell) | **Int7+1 (Roune's concept)** |
@@ -129,10 +137,10 @@ to int8 and not int7... your customers will have an easier time finding
 off-the-shelf quantized models if you do support int8"), the RUN
 instruction's `d` flag enables **native int8 dense mode**: each weight byte
 is a full int8 value for a single contraction step (K=4), and only even
-activation slots (elements 0, 2, 4, 6) participate. Same PEs, same 8-cycle
-wavefront — sparse Int7+1 gets K=8 in the time int8 dense gets K=4, which
-is exactly the 2x structured-sparsity throughput claim, measurable on one
-chip.
+activation slots (elements 0, 2, 4, 6) participate. Same PE, same 4-cycle
+per-output schedule — sparse Int7+1 gets K=8 in the time int8 dense gets
+K=4, which is exactly the 2x structured-sparsity throughput claim,
+measurable on one chip.
 
 ### Element-Exact MXFP6 (E2M3) Compatibility
 
